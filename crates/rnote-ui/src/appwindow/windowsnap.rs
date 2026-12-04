@@ -44,6 +44,7 @@ struct WindowState {
     destroyed: Cell<bool>,
     snap_update_pending: Cell<bool>,
     decoration_before_snap: Cell<Option<WindowDecoration>>,
+    maximized_from_snap: Cell<bool>,
 }
 
 impl WindowState {
@@ -84,6 +85,7 @@ pub(super) fn enable(window: &RnAppWindow) {
         destroyed: Cell::new(false),
         snap_update_pending: Cell::new(false),
         decoration_before_snap: Cell::new(None),
+        maximized_from_snap: Cell::new(false),
     });
     let subclass_state = Box::into_raw(Box::new(Rc::clone(&state)));
     // SAFETY: the subclass owns the reference until WM_NCDESTROY.
@@ -97,12 +99,15 @@ pub(super) fn enable(window: &RnAppWindow) {
 
     if surface.is::<gdk::Toplevel>() {
         surface.connect_local("compute-size", true, move |values| {
-            if state.destroyed.get()
-                || (!state.is_moving()
-                    && state.decoration_before_snap.get().is_none()
-                    && !is_arranged(hwnd))
-                || unsafe { IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 }
-            {
+            if state.destroyed.get() || unsafe { IsIconic(hwnd) } != 0 {
+                return None;
+            }
+            let managed_size = if unsafe { IsZoomed(hwnd) } != 0 {
+                state.maximized_from_snap.get()
+            } else {
+                is_arranged(hwnd)
+            };
+            if !managed_size && !state.is_moving() && state.decoration_before_snap.get().is_none() {
                 return None;
             }
             let window = state.window.upgrade()?;
@@ -175,6 +180,9 @@ unsafe extern "system" fn window_proc(
                 if let Some(native_move) = state.native_move.take()
                     && !state.destroyed.get()
                 {
+                    if native_move.entered && IsZoomed(hwnd) != 0 {
+                        state.maximized_from_snap.set(true);
+                    }
                     if native_move.added_styles != 0 {
                         let current_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                         SetWindowLongW(
@@ -375,6 +383,10 @@ fn update_snap_layout(hwnd: HWND, state: &WindowState) {
         return;
     };
 
+    let maximized = unsafe { IsZoomed(hwnd) } != 0;
+    if !maximized {
+        state.maximized_from_snap.set(false);
+    }
     if is_arranged(hwnd) {
         if !state.is_moving() && state.decoration_before_snap.get().is_none() {
             // The Rnote header bar is part of the application's content.
@@ -386,11 +398,13 @@ fn update_snap_layout(hwnd: HWND, state: &WindowState) {
             window.set_decorated(false);
         }
     } else if let Some(decorated) = state.decoration_before_snap.get() {
+        // GTK can recompute the old snap size after restoring decorations.
+        // Keep the native maximized size until the window leaves that state.
+        state.maximized_from_snap.set(maximized);
         // Read the restored bounds while the native size override is active.
-        let restored_size = client_size(hwnd, surface.scale());
-        if unsafe { IsZoomed(hwnd) } == 0
+        if !maximized
             && !window.is_fullscreen()
-            && let Some((width, height)) = restored_size
+            && let Some((width, height)) = client_size(hwnd, surface.scale())
         {
             window.set_default_size(
                 (width - decorated.width).max(1),
