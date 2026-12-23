@@ -6,10 +6,7 @@ use tracing::warn;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{
-            DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
-            DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
-        },
+        Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute},
         Gdi::ScreenToClient,
     },
     System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
@@ -17,20 +14,21 @@ use windows_sys::Win32::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            DefWindowProcW, GWL_STYLE, GetClientRect, GetWindowLongW, HTCAPTION, HTCLIENT,
-            IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-            SWP_SHOWWINDOW, SetWindowLongW, WINDOWPOS, WM_CAPTURECHANGED, WM_ENTERSIZEMOVE,
-            WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_STYLECHANGING,
-            WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_MAXIMIZEBOX, WS_THICKFRAME,
-            WVR_REDRAW,
+            AdjustWindowRectEx, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GetClientRect,
+            GetWindowLongW, HTCAPTION, HTCLIENT, IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, WINDOWPOS,
+            WM_CAPTURECHANGED, WM_ENTERSIZEMOVE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE,
+            WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT,
+            WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION,
+            WS_MAXIMIZEBOX, WS_THICKFRAME, WVR_REDRAW,
         },
     },
 };
 
-const SNAP_STYLES: u32 = WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX;
+const SNAP_STYLES: u32 = WS_THICKFRAME | WS_MAXIMIZEBOX;
 const GDK_RESIZE_FLAGS: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE;
+const GDK_DRAG_RESIZE_FLAGS: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW;
 const GDK_FRAME_FLAGS: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER;
 
 #[link(name = "gtk-4")]
@@ -67,7 +65,7 @@ struct WindowDecoration {
 }
 
 pub(super) fn enable(window: &RnAppWindow) {
-    if is_window_arranged().is_none() {
+    if is_window_arranged().is_none() || !window.is_resizable() {
         return;
     }
     let Some(surface) = window.surface() else {
@@ -95,6 +93,17 @@ pub(super) fn enable(window: &RnAppWindow) {
             warn!("Failed to enable Windows window snapping");
             return;
         }
+        // Snap Assist checks both capabilities when another window snaps
+        // and again after our move loop returns. GTK draws the entire frame.
+        let policy = DWMNCRP_DISABLED;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY as u32,
+            (&raw const policy).cast(),
+            std::mem::size_of_val(&policy) as u32,
+        );
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        SetWindowLongW(hwnd, GWL_STYLE, (style | SNAP_STYLES) as i32);
     }
 
     if surface.is::<gdk::Toplevel>() {
@@ -162,17 +171,11 @@ unsafe extern "system" fn window_proc(
                 let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                 // A snapped window can be restored by the system without
                 // enabling its native title bar.
-                let move_styles = if was_snapped {
-                    SNAP_STYLES & !WS_CAPTION
-                } else {
-                    SNAP_STYLES
-                };
-                let added_styles = move_styles & !style;
+                let added_styles = if was_snapped { 0 } else { WS_CAPTION & !style };
                 state.native_move.set(Some(NativeMove {
                     added_styles,
                     entered: false,
                 }));
-                let suppress_frame = set_native_frame_policy(hwnd, DWMNCRP_DISABLED);
                 if added_styles != 0 {
                     SetWindowLongW(hwnd, GWL_STYLE, (style | added_styles) as i32);
                 }
@@ -190,9 +193,6 @@ unsafe extern "system" fn window_proc(
                             GWL_STYLE,
                             (current_style & !native_move.added_styles) as i32,
                         );
-                    }
-                    if suppress_frame {
-                        set_native_frame_policy(hwnd, DWMNCRP_USEWINDOWSTYLE);
                     }
                     queue_snap_update(hwnd, &state);
                 }
@@ -219,40 +219,56 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             }
-            WM_NCCALCSIZE if state.is_moving() => {
-                if wparam != 0 && state.decoration_before_snap.get().is_some() {
+            WM_NCCALCSIZE => {
+                if wparam != 0 && state.is_moving() && state.decoration_before_snap.get().is_some()
+                {
                     return WVR_REDRAW as LRESULT;
                 }
                 // Preserve the client image for the compositor's transition.
                 return 0;
             }
-            WM_NCPAINT if state.is_moving() => return 0,
-            WM_NCACTIVATE if state.is_moving() && IsIconic(hwnd) == 0 => {
+            WM_NCPAINT => return 0,
+            WM_NCACTIVATE if IsIconic(hwnd) == 0 => {
                 // Update activation without drawing the temporary native caption.
                 return DefSubclassProc(hwnd, message, wparam, -1);
             }
-            WM_STYLECHANGING if state.is_moving() && wparam as i32 == GWL_STYLE => {
+            WM_STYLECHANGING if wparam as i32 == GWL_STYLE => {
                 let style = &mut *(lparam as *mut STYLESTRUCT);
-                if style.styleNew == style.styleOld & !SNAP_STYLES {
+                // GDK drops native decorations when refreshing a client-side frame.
+                if style.styleNew == style.styleOld & !(SNAP_STYLES | WS_CAPTION) {
                     style.styleNew = style.styleOld;
                 }
             }
-            WM_WINDOWPOSCHANGING if state.is_moving() => {
+            WM_WINDOWPOSCHANGING => {
                 let position = &mut *(lparam as *mut WINDOWPOS);
-                // GDK can update its frame and preferred size while painting in
-                // the move loop. Windows owns the actual bounds until the drop.
+                // Only adjust GDK's frame and size requests. The shell supplies
+                // the final bounds for both the dragged and the chosen window.
                 match position.flags {
-                    GDK_RESIZE_FLAGS => position.flags |= SWP_NOSIZE,
+                    GDK_RESIZE_FLAGS if state.is_moving() => position.flags |= SWP_NOSIZE,
+                    GDK_RESIZE_FLAGS | GDK_DRAG_RESIZE_FLAGS => {
+                        // Undo the frame GDK adds with AdjustWindowRectEx.
+                        // WM_NCCALCSIZE already gives GTK the whole window.
+                        let mut frame = RECT::default();
+                        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                        if AdjustWindowRectEx(&mut frame, style, 0, ex_style) != 0 {
+                            position.cx -= frame.right - frame.left;
+                            position.cy -= frame.bottom - frame.top;
+                            if position.flags == GDK_DRAG_RESIZE_FLAGS {
+                                position.x -= frame.left;
+                                position.y -= frame.top;
+                            }
+                        }
+                    }
                     GDK_FRAME_FLAGS => {
-                        // The GTK frame is already included in the client area.
-                        // Avoid recalculating the native frame while dragging it.
+                        // Ignore GDK's compensation for the style change we vetoed.
                         position.flags =
                             (position.flags & !SWP_FRAMECHANGED) | SWP_NOSIZE | SWP_NOMOVE;
                     }
                     _ => {}
                 }
             }
-            WM_GETMINMAXINFO if state.is_moving() => {
+            WM_GETMINMAXINFO => {
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 let dpi = GetDpiForWindow(hwnd);
                 if let Some(window) = state.window.upgrade().filter(|_| dpi != 0) {
@@ -318,18 +334,6 @@ unsafe extern "system" fn window_proc(
             _ => {}
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
-    }
-}
-
-fn set_native_frame_policy(hwnd: HWND, policy: DWMNCRENDERINGPOLICY) -> bool {
-    // SAFETY: the GUI thread owns hwnd and the attribute takes one policy value.
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY as u32,
-            (&raw const policy).cast(),
-            std::mem::size_of_val(&policy) as u32,
-        ) >= 0
     }
 }
 
